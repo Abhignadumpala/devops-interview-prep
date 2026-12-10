@@ -8,7 +8,7 @@
 |---|---|---|
 | **Part 1: Concepts** | What Karpenter is, core objects (NodePool, EC2NodeClass), consolidation, drift, disruption budgets, how the scale-up / scale-down cycle works | How Karpenter thinks about nodes |
 | **Part 2: Setup** | Install tools, connect kubectl, verify cluster + OIDC, tag subnets/SG, node role, controller role, SQS + EventBridge, aws-auth, Helm *(Helm, NodePool, EC2NodeClass coming later)* | Everything AWS needs before Karpenter can launch a node |
-| **Part 3: Production** | Cost strategies, disruption/drift, monitoring, troubleshooting, real use cases, cheat sheet | *(coming later)* |
+| **Part 3: Production** | 5 cost cutting strategies (Spot mix, Graviton, consolidation, VPA right-sizing, pools by priority), how to implement them, real use cases + KEDA *(disruption/drift, monitoring, cheat sheet coming later)* | How Karpenter cuts the EC2 bill |
 
 ## Table of Contents
 
@@ -39,9 +39,20 @@
 21. [Step 4: Create the EventBridge rules](#21-step-4-create-the-eventbridge-rules)
 22. [Step 5: Let the node role join the cluster (aws-auth)](#22-step-5-let-the-node-role-join-the-cluster-aws-auth)
 23. [Step 6: Install Karpenter with Helm](#23-step-6-install-karpenter-with-helm) *(coming later)*
-24. [Interview Questions](#24-interview-questions)
 
-**Part 3: Production:** *to be added* · Errors and fixes: [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
+**Part 3: Production**
+
+24. [Cost cutting strategies: the big picture](#24-cost-cutting-strategies-the-big-picture)
+25. [Strategy 1: Spot + On-Demand mix](#25-strategy-1-spot--on-demand-mix)
+26. [Strategy 2: Graviton (ARM) first](#26-strategy-2-graviton-arm-first)
+27. [Strategy 3: Aggressive consolidation](#27-strategy-3-aggressive-consolidation)
+28. [Strategy 4: Right-size pods with VPA](#28-strategy-4-right-size-pods-with-vpa)
+29. [Strategy 5: Separate NodePools by priority](#29-strategy-5-separate-nodepools-by-priority)
+30. [How to implement: step by step](#30-how-to-implement-step-by-step)
+31. [Real production use cases](#31-real-production-use-cases)
+32. [Interview Questions](#32-interview-questions)
+
+Errors and fixes: [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
 
 ---
 
@@ -850,7 +861,341 @@ kubectl describe configmap aws-auth -n kube-system
 
 ---
 
-## 24. Interview Questions
+# Part 3: Production
+
+## 24. Cost cutting strategies: the big picture
+
+**Cost optimisation with Karpenter** means paying only for the compute your pods really need, at the cheapest price AWS offers right now. All of it is set in **YAML** (NodePool + pod requests), not in the AWS console.
+
+- **Cheaper price per CPU:** Spot instead of On-Demand, Graviton (ARM) instead of Intel/AMD.
+- **Fewer nodes:** consolidation packs pods tightly and deletes idle nodes.
+- **Smaller requests:** right-size pod CPU/memory so nodes aren't wasted on "just in case".
+
+**Analogy:** running a taxi fleet. Rent cars at the discount lot (**Spot**), choose fuel-efficient models (**Graviton**), send empty cars home (**consolidation**), and stop booking a 7-seater for one person (**right-sizing**). Keep a few owned cars for VIPs (**On-Demand pool**).
+
+```
+            Your monthly EC2 bill
+                    │
+   ┌────────────────┼──────────────────┬───────────────────┬──────────────────┐
+   ▼                ▼                  ▼                   ▼                  ▼
+ 1. Spot +        2. Graviton       3. Consolidation    4. Right-size       5. Separate pools
+ On-Demand mix    (ARM) first       (fewer nodes)       pods (VPA)          by priority
+ price per hour   price per CPU     number of nodes     size of requests    right price per workload
+```
+
+| # | Strategy | What it cuts | Where you set it |
+|---|---|---|---|
+| 1 | Spot + On-Demand mix | Price per hour (Spot is up to ~90% cheaper) | NodePool `karpenter.sh/capacity-type` |
+| 2 | Graviton (ARM) first | Price per CPU (~20% cheaper, better price-performance) | NodePool `kubernetes.io/arch` + instance families |
+| 3 | Aggressive consolidation | Number of idle/half-empty nodes | NodePool `disruption:` |
+| 4 | Right-size with VPA | Over-sized pod requests → smaller nodes | VPA recommendations → Deployment `resources.requests` |
+| 5 | Separate pools by priority | Expensive On-Demand only for critical apps | Multiple NodePools + taints/tolerations + `weight` |
+
+> Class guide claim: **50–80%** compute savings. Real savings depend on your workloads; measure before/after with Cost Explorer (filter by tag `karpenter.sh/nodepool`).
+
+**One-liner:** *Karpenter cuts cost by buying cheaper nodes (Spot, Graviton), running fewer of them (consolidation), and making pods ask only for what they use (right-sizing).*
+
+---
+
+## 25. Strategy 1: Spot + On-Demand mix
+
+**Spot instances** are spare EC2 capacity sold at a big discount (up to ~90% off), but AWS can take them back with a **2-minute warning**. Allowing both Spot and On-Demand in a NodePool lets Karpenter **use Spot first and fall back to On-Demand** when Spot isn't available.
+
+- **Spot for stateless:** web, APIs, batch, CI runners. If a node is taken back, pods just restart elsewhere.
+- **On-Demand for stateful/critical:** databases, StatefulSets, payment services.
+- **Safe because of the SQS queue:** the interruption queue (Part 2, Step 3–4) lets Karpenter drain the node before it disappears.
+
+```yaml
+# example only: NodePool requirements
+- key: karpenter.sh/capacity-type
+  operator: In
+  values: ["spot", "on-demand"]   # Spot preferred; no Spot capacity → On-Demand
+```
+
+**How Karpenter picks:**
+
+```
+Pending pods ──► Is Spot allowed? ──yes──► try Spot (price-capacity-optimized,
+                       │                   from many instance types/AZs)
+                       │                          │ no capacity
+                       no                          ▼
+                       └──────────────────► launch On-Demand (cheapest fit)
+```
+
+| Example (class guide, us-east-1 style prices) | Per hour | 100 nodes × 730 h/month |
+|---|---|---|
+| m5.xlarge On-Demand | ~$0.192 | ~$14,000 |
+| m5.xlarge Spot | ~$0.04 (varies) | ~$2,900 |
+| **Saved** | | **~$11,000/month** |
+
+> The class slide said ~$14,000 saved; working it out (0.152 × 730 × 100) gives ~$11,000 saved. Either way: huge. Spot prices change, check your region.
+
+**Tip:** allow **many instance types** (several families + sizes). More choices = Karpenter finds Spot capacity more often and gets interrupted less.
+
+**One-liner:** *Allow both capacity types; Karpenter launches Spot first and falls back to On-Demand, while the SQS queue handles the 2-minute warning.*
+
+---
+
+## 26. Strategy 2: Graviton (ARM) first
+
+**AWS Graviton** instances (families ending in **g**: `m7g`, `c7g`, `r7g`, `m6g`…) use ARM64 CPUs built by AWS. They're about **20% cheaper** than similar x86 instances and give up to **40% better price-performance** for many web workloads.
+
+- **Allow both archs:** `arm64` + `amd64`, so Karpenter can choose Graviton when it's cheaper.
+- **Images must be multi-arch:** if your image is only `amd64`, it crashes on ARM (`exec format error`).
+- **Karpenter picks by price, not by list order:** Graviton usually wins because it's cheaper. To *force* a preference, use a weighted NodePool (Strategy 5).
+
+```yaml
+# example only: NodePool requirements
+- key: kubernetes.io/arch
+  operator: In
+  values: ["arm64", "amd64"]          # allow both
+- key: karpenter.k8s.aws/instance-family
+  operator: In
+  values: ["m7g", "m6g", "c7g", "c6g", "m6i", "c6i"]   # Graviton + Intel fallback
+```
+
+> **Correction to class guide:** it says families are "ordered by preference (cheapest first)". Karpenter **ignores the order** of `values`; it simply picks the cheapest instance that fits from the whole list.
+
+Build one image that runs on both x86 and ARM (multi-arch) and push it.
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t <account>.dkr.ecr.<region>.amazonaws.com/myapp:1.0 --push .
+```
+
+Check a pod's image supports ARM before allowing `arm64` (look for `linux/arm64` in the output).
+
+```bash
+docker buildx imagetools inspect <image>
+```
+
+**One-liner:** *Allow arm64 + amd64 and Graviton families; Karpenter picks the cheaper Graviton node as long as your images are multi-arch.*
+
+---
+
+## 27. Strategy 3: Aggressive consolidation
+
+**Consolidation** (Part 1, section 6) removes empty nodes and repacks pods from underused nodes onto fewer/cheaper ones. "Aggressive" means using `WhenEmptyOrUnderutilized` with a **short wait**.
+
+- **`WhenEmptyOrUnderutilized`:** delete empty nodes **and** repack half-used ones (not just empty).
+- **`consolidateAfter: 30s`:** how long a node must stay a candidate before Karpenter acts. Short = faster savings, more pod restarts.
+- **Budget `nodes: "10%"`:** never disrupt more than 10% of nodes at once, so the app stays up.
+
+```yaml
+# example only: inside NodePool spec
+disruption:
+  consolidationPolicy: WhenEmptyOrUnderutilized
+  consolidateAfter: 30s      # aggressive, fine for stateless apps
+  budgets:
+    - nodes: "10%"           # max 10% of nodes replaced at a time
+```
+
+| Setting | Stateless (web/API/batch) | Stateful / sensitive |
+|---|---|---|
+| `consolidationPolicy` | `WhenEmptyOrUnderutilized` | `WhenEmpty` |
+| `consolidateAfter` | `30s`–`1m` | `10m`+ |
+| Protect a pod | — | annotation `karpenter.sh/do-not-disrupt: "true"` |
+| Also needed | PodDisruptionBudgets (PDB) so not all replicas move at once | PDB |
+
+**One-liner:** *Consolidation with WhenEmptyOrUnderutilized + short consolidateAfter deletes and repacks nodes quickly; budgets and PDBs keep it safe.*
+
+---
+
+## 28. Strategy 4: Right-size pods with VPA
+
+**Karpenter sizes nodes from pod requests.** If pods request 2 CPU but use 0.2, Karpenter buys big nodes for nothing. The **Vertical Pod Autoscaler (VPA)** in **recommendation mode** watches real usage and tells you the right requests.
+
+- **Recommendation mode (`updateMode: "Off"`):** VPA only suggests; it doesn't restart pods.
+- **You lower the requests** in your Deployment (or Helm values) based on the suggestion.
+- **Smaller requests → more pods per node → fewer/smaller nodes** from Karpenter.
+
+```
+Before: pod requests 2 CPU, uses 0.2  → Karpenter launches 4xlarge nodes  💸
+VPA says: "request 250m"
+After:  pod requests 250m             → same pods fit on 1 large node     💰
+```
+
+```yaml
+# example only: VPA in recommendation mode
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: myapp-vpa
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: myapp
+  updatePolicy:
+    updateMode: "Off"        # recommend only
+```
+
+Read VPA's recommended CPU/memory for the app (look at `Target`).
+
+```bash
+kubectl describe vpa myapp-vpa
+```
+
+> VPA isn't built into EKS; install it first (from the kubernetes/autoscaler repo). Don't let VPA *auto-update* the same metric HPA scales on.
+
+**One-liner:** *VPA tells you what pods really use; you lower requests, and Karpenter launches smaller, fewer nodes.*
+
+---
+
+## 29. Strategy 5: Separate NodePools by priority
+
+Different workloads deserve different prices. Make **several NodePools**: On-Demand for critical apps, Spot for everything else. Use **taints/tolerations** or **nodeSelectors** to send each app to the right pool, and **`weight`** to say which pool Karpenter should try first.
+
+| Pool | Workloads | Capacity | Cost |
+|---|---|---|---|
+| `critical` | Payments, databases, StatefulSets | On-Demand only | 💲💲💲 |
+| `general` (default, weight 50) | Web, APIs, microservices | Spot + On-Demand fallback | 💲 |
+| `batch` | Reports, CI runners, ML jobs | Spot only, consolidate fast | 💲 (cheapest) |
+
+```
+            ┌── toleration "critical" ──► NodePool critical  (On-Demand)
+ Pods ──────┼── no special toleration ──► NodePool general   (Spot → OD)
+            └── toleration "batch" ─────► NodePool batch     (Spot only)
+```
+
+```yaml
+# example only: critical pool (On-Demand, tainted)
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: critical
+spec:
+  template:
+    spec:
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+      taints:
+        - key: workload
+          value: critical
+          effect: NoSchedule
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: default }
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m
+```
+
+```yaml
+# example only: payments Deployment opts in to the critical pool
+tolerations:
+  - key: workload
+    value: critical
+    effect: NoSchedule
+nodeSelector:
+  karpenter.sh/nodepool: critical
+```
+
+**`weight`:** if a pod fits several pools, Karpenter tries the pool with the **higher weight** first (e.g. a Spot+Graviton pool with `weight: 100`, a plain On-Demand pool with `weight: 10`).
+
+**One-liner:** *Separate NodePools by priority: On-Demand for critical, Spot for the rest; taints/tolerations steer pods, weight sets which pool is tried first.*
+
+---
+
+## 30. How to implement: step by step
+
+All 5 strategies come together in **one cost-optimised NodePool** plus a few app changes.
+
+| Step | Do | Strategy |
+|---|---|---|
+| 1 | Make sure the SQS interruption queue + EventBridge rules exist (Part 2) | 1 (safe Spot) |
+| 2 | Build multi-arch images (amd64 + arm64) | 2 |
+| 3 | Apply a general NodePool: Spot + OD, arm64 + amd64, many families, consolidation, budget, limits | 1, 2, 3 |
+| 4 | Apply a `critical` On-Demand NodePool with a taint; add tolerations to critical apps | 5 |
+| 5 | Add PDBs to every Deployment | 3 (safety) |
+| 6 | Install VPA in `Off` mode, lower requests after a week of data | 4 |
+| 7 | Measure: Cost Explorer before vs after, nodes by capacity type | all |
+
+```yaml
+# example only: general-purpose cost-optimised NodePool
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: general
+spec:
+  weight: 50
+  template:
+    spec:
+      requirements:
+        - key: karpenter.sh/capacity-type        # Strategy 1
+          operator: In
+          values: ["spot", "on-demand"]
+        - key: kubernetes.io/arch                # Strategy 2
+          operator: In
+          values: ["arm64", "amd64"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["c", "m", "r"]                # many families = more Spot capacity
+        - key: karpenter.k8s.aws/instance-size
+          operator: In
+          values: ["large", "xlarge", "2xlarge", "4xlarge"]
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: default }
+      expireAfter: 720h                          # replace nodes every 30 days (fresh AMIs)
+  limits:
+    cpu: 200                                     # hard cost ceiling
+  disruption:                                    # Strategy 3
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 30s
+    budgets:
+      - nodes: "10%"
+```
+
+Apply the NodePool.
+
+```bash
+kubectl apply -f nodepool-general.yaml
+```
+
+See which nodes are Spot vs On-Demand, their instance type and architecture.
+
+```bash
+kubectl get nodes -L karpenter.sh/capacity-type,node.kubernetes.io/instance-type,kubernetes.io/arch
+```
+
+List the NodeClaims Karpenter created (one per node it launched).
+
+```bash
+kubectl get nodeclaims
+```
+
+Watch consolidation decisions in Karpenter's logs (look for `disrupting` / `consolidation`).
+
+```bash
+kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter -f | grep -i -E "disrupt|consolidat"
+```
+
+**One-liner:** *Implement cost cutting in YAML: one Spot+Graviton NodePool with consolidation and limits, one On-Demand pool for critical apps, multi-arch images, PDBs, and VPA-tuned requests.*
+
+---
+
+## 31. Real production use cases
+
+> Examples from the class guide; the savings % are the guide's illustrative numbers, not measured by me.
+
+| Scenario | Problem | Karpenter's role | Savings (guide) |
+|---|---|---|---|
+| **E-commerce flash sale** | Traffic spikes 100× in 5 min | Launch hundreds of Spot nodes in ~2 min, remove them after the sale | ~70% vs always-on fleet |
+| **ML platform** | GPUs needed for training, idle 20 h/day | Scale GPU nodes 0 → 50 for training, back to 0 | ~90% GPU cost |
+| **Fintech API** | Critical payments + batch reports | 2 NodePools: On-Demand for payments, Spot for batch | ~45% overall |
+| **SaaS multi-tenant** | Each customer's load unpredictable | One NodePool serves all tenants | No over-provisioning buffer |
+| **CI/CD runners** | 0–100 build jobs at once | Spot nodes for build pods, removed when idle | ~80% vs fixed runner fleet |
+
+**Karpenter + KEDA (advanced pattern):** **KEDA** scales **pods** from 0 based on events (queue depth, Kafka lag, cron). Karpenter then scales **nodes** for those pods. Queue empty → pods 0 → nodes 0 → **cost 0**.
+
+```
+ SQS/Kafka messages ↑ ──► KEDA adds pods ──► pods Pending ──► Karpenter adds Spot nodes
+ queue empty        ──► KEDA → 0 pods   ──► nodes empty  ──► Karpenter deletes nodes 💰
+```
+
+**One-liner:** *KEDA scales pods on events, Karpenter scales nodes for them: together they scale from zero to production and back to zero.*
+
+---
+
+## 32. Interview Questions
 
 ### ⭐ Very Important
 
@@ -904,3 +1249,21 @@ AWS sends a 2-minute Spot interruption warning (plus rebalance, health and state
 
 **Q14. What does `aws eks update-kubeconfig` do?**
 Adds the cluster endpoint, CA cert and an `aws eks get-token` auth command to `~/.kube/config`, so kubectl can talk to the EKS cluster.
+
+**Q15. How do you cut EKS compute cost with Karpenter?**
+Five ways: Spot + On-Demand mix, Graviton (ARM) instances, aggressive consolidation, right-sized pod requests (VPA), and separate NodePools so only critical apps use On-Demand. All set in NodePool YAML and pod specs.
+
+**Q16. How does Karpenter handle Spot interruptions?**
+AWS sends a 2-minute warning → EventBridge → SQS queue → Karpenter cordons and drains the node and launches a replacement, so pods move before the instance is reclaimed.
+
+**Q17. If you list instance families in a NodePool, does Karpenter use them in that order?**
+No. Order is ignored; Karpenter picks the cheapest instance that fits from the whole allowed list. Use NodePool `weight` to prefer one pool over another.
+
+**Q18. What must you check before allowing arm64 (Graviton)?**
+That every container image is multi-arch (has a `linux/arm64` variant), otherwise pods fail with `exec format error`.
+
+**Q19. How do you stop consolidation from disrupting a critical pod?**
+Add PDBs, set a disruption budget, use `WhenEmpty` for that pool, or annotate the pod with `karpenter.sh/do-not-disrupt: "true"`.
+
+**Q20. How does VPA help Karpenter save money?**
+Karpenter sizes nodes from pod requests. VPA (recommendation mode) shows real usage, you lower inflated requests, and Karpenter launches smaller/fewer nodes.

@@ -42,3 +42,17 @@ Read the Karpenter controller logs.
 ```bash
 kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --tail=50
 ```
+
+## 3. Pods crash with `exec format error` after allowing Graviton
+
+| | |
+|---|---|
+| **Symptom** | Pods on new `m7g`/`c7g` nodes go `CrashLoopBackOff`, logs show `exec format error` |
+| **Cause** | Image is built only for `amd64`, but Karpenter put it on an `arm64` (Graviton) node |
+| **Fix** | Rebuild the image multi-arch, or pin that app to x86 with `nodeSelector: kubernetes.io/arch: amd64` |
+
+Check which architectures an image supports.
+
+```bash
+docker buildx imagetools inspect <image>
+```
